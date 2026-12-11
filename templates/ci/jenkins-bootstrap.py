@@ -56,7 +56,7 @@ def preflight(env):
     valid_root = root.is_absolute() and root.is_dir()
     check("gate-root", valid_root, "固定 Gate 目录可读取" if valid_root else "固定 Gate 目录不存在或不可读取：" + str(root),
           "在该Jenkins节点运行本包的接入Jenkins脚本；使用安装回执中的 gateHome。包内入口为 bin/wl-skills-gate.js。")
-    expected = env.get("WL_BOOTSTRAP_GATE_VERSION", "0.13.19")
+    expected = env.get("WL_BOOTSTRAP_GATE_VERSION", "0.13.20")
     try:
         package = json.loads((root / "package.json").read_text())
         observed = str(package.get("name")) + "@" + str(package.get("version"))
@@ -218,10 +218,15 @@ def failure_people(env):
     owner = owners.get(project, {})
     if not isinstance(owner, dict):
         owner = {"technicalManager": owner}
-    trigger_id = env.get("WL_GATE_BUILD_USER_ID") or env.get("BUILD_USER_ID")
-    trigger_name = people.get(trigger_id, {}).get("name") or env.get("WL_GATE_BUILD_USER_NAME") or env.get("BUILD_USER") or trigger_id
+    cause = env.get("WL_GATE_BUILD_TRIGGER")
+    trigger_id = env.get("WL_GATE_BUILD_USER_ID")
+    if not cause:
+        trigger_id = trigger_id or env.get("BUILD_USER_ID")
+    elif cause != "manual":
+        trigger_id = None
+    trigger_name = (people.get(trigger_id, {}).get("name") or env.get("WL_GATE_BUILD_USER_NAME") or trigger_id) if trigger_id else None
     public = not project and env.get("JOB_NAME", "").split("/")[-1] in ("wl-quality-doctor", "wl-quality-fleet", "wl-quality-central", "wl-quality-review", "wl-quality-verify")
-    executor = next((env.get(k) for k in ("WL_GATE_BUILD_USER_ID", "BUILD_USER_ID", "gitlabUserUsername") if env.get(k) in people), None) or owner.get("executor")
+    executor = trigger_id
     manager = owner.get("technicalManager")
     def identity(actor):
         p = people.get(actor, {})
@@ -325,7 +330,8 @@ def notify(report, env, opener=None, now=None):
             if len(raw) > 65536:
                 return dict(status="unknown", reason="响应超出校验上限", originalFailurePreserved=True)
             result = json.loads(raw)
-            ok = response.status == 200 and isinstance(result, dict) and any(type(result.get(key)) is int and result[key] == 0 for key in ("code", "StatusCode"))
+            codes = [result[key] for key in ("code", "StatusCode") if key in result] if isinstance(result, dict) else []
+            ok = response.status == 200 and bool(codes) and all(type(code) is int and code == 0 for code in codes)
             people = failure_people(env)
             complete = ok and (env.get("WL_BOOTSTRAP_ACTION") == "notify-test" or not people["missing"])
             return dict(status="sent" if ok else "rejected", reason="飞书已确认接收" if ok else "飞书未确认接收；检查机器人安全设置", providerAccepted=ok, notificationComplete=complete, mentionMissing=people["missing"], mentionDeliveryConfirmed=False, originalFailurePreserved=True)

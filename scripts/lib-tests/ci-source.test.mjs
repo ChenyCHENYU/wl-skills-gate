@@ -5,8 +5,11 @@ import path from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { collectCiSource } from "../../lib/ci-source.js";
-import { createBuildLifecycle } from "../../lib/lifecycle-source.js";
+import { ciReviewBlockers, createBuildLifecycle, inspectCiObservation, signCollectedReleaseProof } from "../../lib/lifecycle-source.js";
 import { archiveQualityReport } from "../../lib/report-publication.js";
+import { jenkinsJobConfigHash } from "../../lib/jenkins-job-config.js";
+import { CHECK_RECEIPT_PATH, ENTRY_CONTEXT_PATH } from "../../lib/jenkins-entry-contract.js";
+import { recoverCiReportPublication } from "../../lib/ci-report-recovery.js";
 
 const sha = "a".repeat(40), origin = "https://ci.example.invalid";
 function fixture(t, system = "gitlab") {
@@ -37,8 +40,8 @@ function fixture(t, system = "gitlab") {
     if (value instanceof Response) return value;
     return new Response(JSON.stringify(value), { status: 200, headers: { "Content-Type": "application/json" } });
   };
-  const run = async () => { writeFileSync(configFile, JSON.stringify(config)); writeFileSync(requestFile, JSON.stringify(request)); return collectCiSource({ configFile, requestFile, outDir, fetchImpl, env: { CI_TOKEN: "TOP_SECRET", CI_USER: "reader" }, now: Date.parse("2026-10-15T00:00:00Z") }); };
-  return { config, summary, pipeline, jobs, build, request, calls, outDir, configFile, run, extra, modify: (fn) => modifyResponse = fn };
+  const run = async (actors = {}) => { writeFileSync(configFile, JSON.stringify(config)); writeFileSync(requestFile, JSON.stringify(request)); return collectCiSource({ configFile, requestFile, outDir, fetchImpl, actors, env: { CI_TOKEN: "TOP_SECRET", CI_USER: "reader" }, now: Date.parse("2026-10-15T00:00:00Z") }); };
+  return { config, summary, pipeline, jobs, build, request, calls, outDir, configFile, run, extra, fetchImpl, modify: (fn) => modifyResponse = fn };
 }
 
 for (const mode of ["valid", "login", "403"]) test(`Jenkins发布报告${mode}经真实采集校验，详情不再指向摘要JSON`, async (t) => {
@@ -49,12 +52,118 @@ for (const mode of ["valid", "login", "403"]) test(`Jenkins发布报告${mode}�
   f.config.artifacts.paths.push(manifestPath); f.build.artifacts.push({ relativePath: manifestPath });
   f.config.reportPublication = { manifestPath };
   f.extra.set(`/job/produce/job/build/45/artifact/${manifestPath}`, () => new Response(JSON.stringify(publication)));
+  f.extra.set(new URL('report.css',publication.reportUrl).pathname,()=>new Response(readFileSync(path.join(publication.archiveDir,'report.css')),{headers:{'content-type':'text/css'}}));
   f.extra.set(new URL(publication.reportUrl).pathname, () => new Response(mode === "valid" ? readFileSync(publication.entryFile) : "<html>Sign in</html>", { status: mode === "403" ? 403 : 200, headers: { "Content-Type": "text/html" } }));
-  if (mode !== "valid") { await assert.rejects(f.run, /在线报告|HTTP 403/); assert(!existsSync(f.outDir)); return; }
   const result = await f.run(), event = JSON.parse(readFileSync(result.eventFile));
+  if (mode !== "valid") {
+    assert.equal(event.reportPublication,"unavailable");
+    assert.equal(event.reportUrl,`${origin}/job/produce/job/build/45/`);
+    assert(!existsSync(path.join(f.outDir,"published-report.html")));
+    assert.equal(JSON.parse(readFileSync(result.sourceFile)).qualityEvidence.decision,"passed"); return;
+  }
   assert.equal(event.reportUrl, publication.reportUrl); assert(!event.reportUrl.endsWith(".json"));
   assert.equal(readFileSync(path.join(f.outDir, "published-report.html"), "utf8"), readFileSync(publication.entryFile, "utf8"));
   assert.equal(JSON.parse(readFileSync(result.sourceFile)).publishedReport.htmlSha256, publication.htmlSha256);
+});
+
+for (const mode of ["valid","full-404","wrong-full-bytes","missing-manifest"]) test(`轻量概览完整证据 ${mode}：质量结论与在线详情独立`,async t=>{
+  const f=fixture(t,"jenkins"), buildUrl=`${origin}/job/produce/job/build/45/`, manifestPath="quality/publication.json";
+  f.summary.run.stage="ci";
+  const publication=archiveQualityReport({input:{summary:f.summary,dimensions:[]},outDir:path.join(path.dirname(f.outDir),"published"),jenkinsBuildUrl:buildUrl,publicationOverview:true});
+  f.config.artifacts.paths.push(manifestPath); f.config.reportPublication={manifestPath};
+  if(mode!=="missing-manifest")f.build.artifacts.push({relativePath:manifestPath});
+  f.extra.set(new URL('report.css',publication.reportUrl).pathname,()=>new Response(readFileSync(path.join(publication.archiveDir,'report.css')),{headers:{'content-type':'text/css'}}));
+  f.extra.set(new URL(publication.reportUrl).pathname,()=>new Response(readFileSync(publication.entryFile),{headers:{"content-type":"text/html"}}));
+  f.extra.set(`/job/produce/job/build/45/artifact/${manifestPath}`,()=>new Response(JSON.stringify(publication)));
+  f.extra.set(new URL(publication.evidenceUrl).pathname,()=>new Response(mode==="valid"?readFileSync(path.join(publication.archiveDir,"quality-summary.json")):"{}",{status:mode==="full-404"?404:200,headers:{"content-type":"application/json"}}));
+  const result=await f.run(), source=JSON.parse(readFileSync(result.sourceFile)), event=JSON.parse(readFileSync(result.eventFile));
+  assert.equal(source.qualityEvidence.decision,"passed");
+  assert.equal(event.reportUrl,mode==="valid"?publication.reportUrl:buildUrl);
+  assert.equal(source.publishedReport.status,mode==="valid"?"accessible":"unavailable");
+  assert.equal(f.calls.some(({url})=>url===publication.evidenceUrl), mode!=="missing-manifest");
+  const verified=inspectCiObservation({configFile:f.configFile,sourceFile:result.sourceFile,sha,now:Date.parse("2026-10-15T00:00:00Z")});
+  assert.deepEqual(ciReviewBlockers(verified.config,verified.value),mode==="valid"?[]:["ci-report-publication:unavailable"]);
+  if(mode!=="valid"){
+    const options={configFile:f.configFile,sourceFile:result.sourceFile,sha,env:"uat",outDir:path.join(path.dirname(f.outDir),"build-fact"),now:Date.parse("2026-10-15T00:00:00Z")};
+    assert.equal(createBuildLifecycle(options).status,"failed");
+    assert.throws(()=>signCollectedReleaseProof(options),/已核验的发布证据/);
+  }
+});
+
+test("stable-v1保留原始摘要，复核使用批准规范化摘要；兼容以往raw回执",async t=>{
+  const f=fixture(t,"jenkins"), xml='<flow-definition><description>fixture</description></flow-definition>';
+  f.config.jobConfigHashScheme="stable-v1";
+  f.config.jobConfigHash=jenkinsJobConfigHash(xml,"stable-v1");
+  f.extra.set("/job/produce/job/build/config.xml",()=>new Response(xml));
+  const result=await f.run(), source=JSON.parse(readFileSync(result.sourceFile));
+  const inspect=(g,file)=>inspectCiObservation({configFile:g.configFile,sourceFile:file,sha,now:Date.parse("2026-10-15T00:00:00Z")});
+  assert.equal(source.responses[0].approvedSha256,f.config.jobConfigHash);
+  assert.equal(source.responses[0].sha256,jenkinsJobConfigHash(xml,"raw"));
+  assert.notEqual(source.responses[0].approvedSha256,source.responses[0].sha256);
+  assert.equal(inspect(f,result.sourceFile).value.status,"success");
+  source.responses[0].scheme="raw";
+  writeFileSync(result.sourceFile,JSON.stringify(source));
+  assert.throws(()=>inspect(f,result.sourceFile),/原始API响应摘要不一致/);
+  const old=fixture(t,"jenkins"), prior=await old.run(), legacy=JSON.parse(readFileSync(prior.sourceFile));
+  delete legacy.responses[0].approvedSha256;delete legacy.responses[0].scheme;
+  writeFileSync(prior.sourceFile,JSON.stringify(legacy));
+  assert.equal(inspect(old,prior.sourceFile).value.status,"success");
+});
+
+for (const manifestInitiallyArchived of [true, false]) test(`同轮补验使用固定证据且不覆盖旧结果，初始清单存在：${manifestInitiallyArchived}`, async t => {
+  const f=fixture(t,"jenkins"), buildUrl=`${origin}/job/produce/job/build/45/`, manifestPath="quality/publication.json";
+  f.summary.run.stage="ci";
+  const publication=archiveQualityReport({input:{summary:f.summary,dimensions:[]},outDir:path.join(path.dirname(f.outDir),"published"),jenkinsBuildUrl:buildUrl,publicationOverview:true});
+  f.config.artifacts.paths.push(manifestPath); f.config.reportPublication={manifestPath};
+  if(manifestInitiallyArchived)f.build.artifacts.push({relativePath:manifestPath});
+  const manifestRoute=`/job/produce/job/build/45/artifact/${manifestPath}`;
+  f.extra.set(manifestRoute,()=>new Response(JSON.stringify(publication)));
+  f.extra.set(new URL('report.css',publication.reportUrl).pathname,()=>new Response(readFileSync(path.join(publication.archiveDir,'report.css')),{headers:{'content-type':'text/css'}}));
+  f.extra.set(new URL(publication.reportUrl).pathname,()=>new Response(readFileSync(publication.entryFile),{headers:{"content-type":"text/html"}}));
+  f.extra.set(new URL(publication.evidenceUrl).pathname,()=>new Response("missing",{status:404}));
+  const original=await f.run(), oldSource=readFileSync(original.sourceFile), oldEvent=readFileSync(original.eventFile);
+  f.extra.set(new URL(publication.evidenceUrl).pathname,()=>new Response(readFileSync(path.join(publication.archiveDir,"quality-summary.json")),{headers:{"content-type":"application/json"}}));
+  f.calls.length=0;
+  const now=Date.parse("2026-10-15T00:00:00Z")+60_000;
+  const recovered=await recoverCiReportPublication({configFile:f.configFile,sourceFile:original.sourceFile,eventFile:original.eventFile,
+    outDir:path.join(path.dirname(f.outDir),"repair"),fetchImpl:f.fetchImpl,env:{CI_USER:"reader",CI_TOKEN:"fixture-token"},now});
+  assert.equal(recovered.payload.reportUrl,publication.reportUrl);
+  assert.deepEqual(readFileSync(original.sourceFile),oldSource);
+  assert.deepEqual(readFileSync(original.eventFile),oldEvent);
+  const next=inspectCiObservation({configFile:f.configFile,sourceFile:recovered.sourceFile,sha,now});
+  assert.deepEqual(ciReviewBlockers(next.config,next.value),[]);
+  assert.equal(next.value.observedAt,JSON.parse(oldSource).observedAt);
+  assert(f.calls.every(call=>!call.url.endsWith("/artifact/quality/summary.json")));
+});
+
+for (const [mode, jenResult] of [["verified","UNSTABLE"],["publisher-failed","FAILURE"],["old-receipt","UNSTABLE"],["no-receipt","UNSTABLE"]]) test(`Jenkins结束状态 ${mode}：真实 CHECK 独立保留，仍不能当成构建成功`,async t=>{
+  const f=fixture(t,"jenkins"), buildUrl=`${origin}/job/produce/job/build/45/`, route="/job/produce/job/build/45/artifact/";
+  f.summary.run.stage="ci";f.summary.run.sourceDigest="1".repeat(64);f.summary.run.trace={branch:"uat"};
+  f.config.nativeEntry={runtimeHash:"b".repeat(64),entryPointHash:"c".repeat(64)};
+  f.config.artifacts.paths.push(ENTRY_CONTEXT_PATH);f.build.artifacts.push({relativePath:ENTRY_CONTEXT_PATH});f.build.result=jenResult;
+  const proof={schemaVersion:1,kind:"wl-quality-native-execution",project:"demo",scope:"standard",job:"produce/build",buildNumber:"45",sha,
+    sourceDigest:f.summary.run.sourceDigest,registryHash:"2".repeat(64),bindingHash:"3".repeat(64),...f.config.nativeEntry};
+  f.extra.set(route+ENTRY_CONTEXT_PATH,()=>new Response(JSON.stringify(proof)));
+  if (mode!=="no-receipt") {
+    f.build.artifacts.push({relativePath:CHECK_RECEIPT_PATH});
+    f.extra.set(route+CHECK_RECEIPT_PATH,()=>new Response(JSON.stringify({...proof,kind:"wl-quality-check-receipt",branch:"uat",buildUrl,
+      buildNumber:mode==="old-receipt"?"44":"45",eventId:f.summary.run.eventId,
+      summarySha256:createHash("sha256").update(JSON.stringify(f.summary)).digest("hex"),checkExitCode:0,approved:false})));
+  }
+  const notificationPath="quality-reports/ci-integration/notification.json";
+  f.build.artifacts.push({relativePath:notificationPath});
+  f.extra.set(route+notificationPath,()=>new Response(JSON.stringify({status:"sent",providerAccepted:true,mentionMappingComplete:false,
+    evidence:{project:"demo",commitSha:sha,eventId:f.summary.run.eventId,buildNumber:"45",buildUrl}})));
+  const result=await f.run(), now=Date.parse("2026-10-15T00:00:00Z"), source=inspectCiObservation({configFile:f.configFile,sourceFile:result.sourceFile,sha,now}).value;
+  assert.equal(result.passed,false);assert.equal(source.jenkinsResult,jenResult);
+  if(mode==="verified"||mode==="publisher-failed"){
+    const event=JSON.parse(readFileSync(result.eventFile));assert.equal(event.independentCheck.status,"passed");assert.equal(event.independentCheck.buildAuthorized,false);
+    assert.equal(event.notification.providerAccepted,true);assert.equal(event.notification.mentionMappingComplete,false);
+  } else {
+    assert.equal(result.eventFile,null);assert.equal(source.qualityEvidence.reason,"quality-report-ci-status-conflict");
+  }
+  const actual= createBuildLifecycle({configFile:f.configFile,sourceFile:result.sourceFile,sha,env:"uat",outDir:path.join(path.dirname(f.outDir),"build-fact"),now});
+  assert.equal(actual.status,"failed");
 });
 
 for (const system of ["gitlab", "jenkins"]) test(`${system}固定来源查询真实身份和工件，生成未签事件，不保存凭据`, async (t) => {
@@ -173,4 +282,13 @@ test("作业成功但固定工件缺失仍严格拒绝，不降级成成功事�
 for(const mode of ['valid','missing','old-runtime','other-sha'])test(`Jenkins公共入口证据${mode}：固定路径与包升级隔离`,async t=>{
  const f=fixture(t,'jenkins'),p='quality-reports/ci-integration/entry-context.json';f.config.nativeEntry={runtimeHash:'b'.repeat(64),entryPointHash:'c'.repeat(64)};f.config.artifacts.paths.push(p);if(mode!=='missing')f.build.artifacts.push({relativePath:p});f.extra.set(`/job/produce/job/build/45/artifact/${p}`,()=>new Response(JSON.stringify({schemaVersion:1,kind:'wl-quality-native-execution',project:'demo',scope:'standard',job:'produce/build',buildNumber:45,sha:mode==='other-sha'?'f'.repeat(40):sha,sourceDigest:'1'.repeat(64),registryHash:'2'.repeat(64),bindingHash:'3'.repeat(64),runtimeHash:mode==='old-runtime'?'d'.repeat(64):f.config.nativeEntry.runtimeHash,entryPointHash:f.config.nativeEntry.entryPointHash})));
  if(mode==='valid')assert.equal((await f.run()).passed,true);else await assert.rejects(f.run,/公共入口|旧报告|固定工件缺失/);
+});
+
+test("Jenkins 卡片执行人来自该次构建的账号映射，Review 保留候选作者", async t => {
+  const f=fixture(t,'jenkins');
+  f.build.actions.push({causes:[{_class:'hudson.model.Cause$UserIdCause',userId:'clicked'}]});
+  const r=await f.run({clicked:'manager'});
+  const event=JSON.parse(readFileSync(r.eventFile));
+  assert.deepEqual(event.jenkinsTrigger,{account:'clicked',employeeId:'manager'});
+  assert.equal(event.authorId,'author');
 });

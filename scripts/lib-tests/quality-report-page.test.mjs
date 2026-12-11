@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {renderPipelineReviewReport,pipelineReviewView} from '../../lib/project-review-report.js';
+import {renderPipelineReviewReport,renderProjectReviewReport,pipelineReviewView} from '../../lib/project-review-report.js';
 import {pipelineCheckNotification} from '../../lib/pipeline-notification.js';
 import {pipelineDiagnostics} from '../../lib/notification-diagnostics.js';
 
@@ -32,4 +32,44 @@ test('检查原始原因与门禁包装原因不重复展示，不吞掉独立�
 test('原生UI与交互维度别名准确归入九维UI，未知维度继续保留',()=>{
  const x=input();x.summary.findings=[{dimension:'UI与交互',severity:'warning',file:'src/a.vue',ruleId:'UI/ONE',message:'交互问题'},{dimension:'未知维度',severity:'error',file:'src/b.vue',ruleId:'OTHER',message:'需归类'}];
  const v=pipelineReviewView(x);assert.equal(v.rows.find(d=>d.id==='ui').items.length,1);assert.equal(v.unclassified.length,1);
+});
+test('发布概览模拟 8,002 项发现和 300 项检查，保留精确风险/九维总数且只渲染高优先样例',()=>{
+ const x=input(),long='&<\'"'.repeat(400),bytes=value=>Buffer.byteLength(value,'utf8');
+ x.summary.findings=Array.from({length:8000},(_,i)=>({fingerprint:`item-${i}`,dimension:'coding',severity:'warning',ruleId:`W/${i}`,
+   file:`src/long/${i}/${long}.ts`,line:i+1,message:`较长警告 ${i} ${long}`,suggestion:long,
+   occurrences:Array.from({length:11},(_,j)=>({line:j+1})),relatedLocations:Array.from({length:8},(_,j)=>({line:j+1,file:`src/${long}.ts`}))}));
+ x.summary.findings.push({fingerprint:'blocker-tail',dimension:'coding',severity:'blocker',ruleId:'BLOCKER',message:'最后一项极高问题排在首位'},
+   {fingerprint:'unclassified-tail',dimension:'unknown',severity:'error',ruleId:'ERROR',message:'需归类的严重发现'});
+ x.summary.checks=Array.from({length:300},(_,i)=>({checkId:`fixture-check-${i}`,status:i>=270?'invalid':'ok',durationMs:30,reason:long}));
+ x.presentation.changeFindings=[...x.summary.findings];
+ const before=JSON.stringify(x),html=renderPipelineReviewReport(x,{publicationOverview:true});
+ assert(bytes(html)<=256*1024,`overview ${bytes(html)} bytes`);
+ assert.match(html,/class="metric warning"[^>]*><span>警告<\/span><b>8000<\/b>/);
+ assert.match(html,/id="dimension-coding"[^\n]+8001 项发现/);
+ assert.match(html,/待归类发现 <small>1 项/);
+ assert.match(html,/展示 12\/8002 项/);
+ assert.match(html,/展示前 5 项/);
+ assert(html.indexOf('最后一项极高问题排在首位')<html.indexOf('需归类的严重发现'));
+ assert.doesNotMatch(html,/较长警告 7999/);
+ assert.equal((html.match(/class="finding-preview issue-card"/g)||[]).length,17);
+ assert.match(html,/href="quality-summary\.json">本轮完整原始证据/);
+ assert.equal((html.match(/id="issues"/g)||[]).length,1);
+ assert.match(html,/id="execution-log"/);
+ assert.match(html,/共 300 项检查/);
+ assert.match(html,/展开检查记录（20\/300 项）/);
+ assert.match(html,/fixture-check-270 · 30 毫秒/);
+ assert.doesNotMatch(html,/fixture-check-299/);
+ assert.match(html,/https:\/\/jenkins.example.invalid\/job\/pilot\/12\/console/);
+ assert.doesNotMatch(html,/<script\b|<iframe\b|<form\b|src="https?:/i);
+ assert.equal(JSON.stringify(x),before);
+});
+test('规模较小仍能进入全部线上证据，本地报告继续显示完整问题',()=>{
+ const x=input();x.summary.findings=x.summary.findings.slice(0,2);
+ const ci=renderPipelineReviewReport(x,{publicationOverview:true});
+ assert.match(ci,/本轮完整原始证据（JSON）/);
+ assert.match(ci,/展示 2\/2 项/);
+ x.summary.run.stage='local-hook';
+ const local=renderProjectReviewReport(x,{publicationOverview:true});
+ assert.doesNotMatch(local,/href="quality-summary\.json"/);
+ assert.equal((local.match(/class="issue" data-risk=/g)||[]).length,2);
 });

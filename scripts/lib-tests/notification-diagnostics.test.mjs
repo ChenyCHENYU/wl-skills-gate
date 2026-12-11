@@ -19,9 +19,20 @@ test('真实CLI异常留存实际原因，Python后置卡读取同一Job/build�
  const configFile=path.join(config,'jenkins-ops.json');const c={schemaVersion:1,kind:'wl-quality-jenkins-ops',jobMappings:{[env.JOB_NAME]:{project:'produce'}},people,owners:{produce:{executor:'dev',technicalManager:'lead',managerSubmissionNotify:'observer'}}};writeFileSync(configFile,JSON.stringify(c));
  const r=spawnSync(process.execPath,[path.join(root,'bin/wl-skills-gate.js'),'jenkins','inspect','--registry',path.join(cwd,'..',path.basename(cwd)+'-not-present.json')],{cwd,env:{...process.env,...env},encoding:'utf8'});assert.equal(r.status,2,r.stderr);
  const original=JSON.parse(readFileSync(path.join(cwd,'quality-reports/ci-integration/failure-19.json')));assert.match(original.diagnostics[0].reason,/not-present|ENOENT|不存在/);
- const result=card(cwd,{WL_GATE_FAILURE_CONFIG_DIR:config}),text=JSON.stringify(result);assert(text.includes(original.diagnostics[0].reason));assert(text.includes('<at id=\\"dev_id\\"></at>'));assert(text.includes('<at id=\\"lead_id\\"></at>'));assert(!text.includes('具体原因见 Jenkins 控制台'));
- c.owners.produce.executor='lead';writeFileSync(configFile,JSON.stringify(c));const same=JSON.stringify(card(cwd,{WL_GATE_FAILURE_CONFIG_DIR:config}));assert.equal((same.match(/<at id=\\"lead_id\\">/g)||[]).length,1);assert(same.includes('observer_id'));
- delete c.people.lead.feishu;writeFileSync(configFile,JSON.stringify(c));assert.match(JSON.stringify(card(cwd,{WL_GATE_FAILURE_CONFIG_DIR:config})),/责任人提醒未完成/);
+ const publicContext={WL_GATE_FAILURE_CONFIG_DIR:config};
+ const manual=account=>({...publicContext,WL_GATE_BUILD_TRIGGER:'manual',WL_GATE_BUILD_USER_ID:account});
+ const mentionIds=payload=>Array.from(JSON.stringify(payload).matchAll(/<at id=\\"([^"\\]+)\\"><\/at>/g),match=>match[1]);
+ const unattributed=card(cwd,publicContext);
+ assert.match(JSON.stringify(unattributed),/责任人提醒未完成/);
+ assert.deepEqual(mentionIds(unattributed),['lead_id']);
+ const actual=card(cwd,manual('dev')),text=JSON.stringify(actual);
+ assert(text.includes(original.diagnostics[0].reason));
+ assert.deepEqual(mentionIds(actual),['dev_id','lead_id']);
+ assert(!text.includes('具体原因见 Jenkins 控制台'));
+ const same=card(cwd,manual('lead'));
+ assert.deepEqual(mentionIds(same),['lead_id','observer_id']);
+ delete c.people.lead.feishu;writeFileSync(configFile,JSON.stringify(c));
+ assert.match(JSON.stringify(card(cwd,manual('lead'))),/责任人提醒未完成/);
 });
 test('旧运行、错Job及符号链接的诊断不能冒充本轮具体失败',t=>{
  const cwd=fixture(t);recordJenkinsFailure('独有旧原因',{env,root:cwd});const file=path.join(cwd,'quality-reports/ci-integration/failure-19.json'),v=JSON.parse(readFileSync(file));

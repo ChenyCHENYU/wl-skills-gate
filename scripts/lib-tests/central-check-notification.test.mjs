@@ -27,3 +27,33 @@ test('中央项目合并或CI通过消息依旧@双方，缺一人映射仍报�
  const partial=centralCheckNotification(snapshot,missing);assert.deepEqual(partial.mentions,['test_dev']);assert.equal(partial.notificationComplete,false);
  assert.match(JSON.stringify(partial.payload),/责任人提醒未完成/);assert.equal(partial.payload.card.header.template,'orange');
 });
+test('中央卡片区分扫描、Jenkins、报告和已有通知回执，缺证据只给本轮构建入口',()=>{
+ const {report,event}=input('passed');report.findings=[];
+ Object.assign(event,{reportUrl:event.pipelineUrl,jenkinsResult:'UNSTABLE',reportPublication:'unavailable',
+  notification:{status:'sent',providerAccepted:true,mentionMappingComplete:false}});
+ const snapshot=checkSnapshot(report,event,config.projects.produce.scopes.sit.notification);
+ const card=centralCheckNotification(snapshot,config).payload,serialized=JSON.stringify(card);
+ assert.match(serialized,/机器结果已记录/);
+ assert.match(serialized,/结果不稳定/);
+ assert.match(serialized,/本轮完整报告未能验证/);
+ assert.match(serialized,/飞书已接收，责任人 @ 尚未齐备/);
+ const buttons=card.card.body.elements.find(element=>element.tag==='column_set'&&element.columns.some(column=>column.elements.some(node=>node.tag==='button'))).columns.flatMap(column=>column.elements);
+ assert.deepEqual(buttons.map(button=>[button.text.content,button.behaviors[0].default_url]),[['本轮构建',event.pipelineUrl]]);
+});
+
+test('中央CI提醒人工构建的实际操作人，项目合并提醒候选作者',()=>{
+ const {report,event}=input();
+ event.source={system:'jenkins'};event.jenkinsTrigger={account:'operator-login',employeeId:null};
+ const cfg=structuredClone(config), project=cfg.projects.produce, notification=project.scopes.sit.notification;
+ cfg.people.lead.feishu.verified=true;cfg.people.dev.feishu.verified=true;
+ notification.surface='ci-summary';
+ let snapshot=checkSnapshot(report,event,notification), notice=centralCheckNotification(snapshot,cfg);
+ assert.equal(snapshot.authorId,'dev');assert.equal(notice.notificationComplete,false);
+ assert.deepEqual(notice.mentions,['test_lead']);assert.match(JSON.stringify(notice.payload),/operator-login/);
+ event.jenkinsTrigger.employeeId='dev';
+ notice=centralCheckNotification(checkSnapshot(report,event,notification),cfg);
+ assert.deepEqual(notice.mentions,['test_dev','test_lead']);assert.equal(notice.notificationComplete,true);
+ notification.surface='project-summary';event.jenkinsTrigger.employeeId=null;
+ snapshot=checkSnapshot(report,event,notification);notice=centralCheckNotification(snapshot,cfg);
+ assert.deepEqual(notice.mentions,['test_dev','test_lead']);assert.match(JSON.stringify(notice.payload),/提交责任人/);
+});

@@ -18,3 +18,11 @@ test('运行目录合并不覆盖现场配置',()=>{const seed=directory();seed.
 test('所有Jenkins脚本与备用模板都不构造沙箱未批准的JSON解析器',()=>{const directory=new URL('../../templates/ci/',import.meta.url);for(const name of readdirSync(directory).filter(n=>n.endsWith('.groovy')||n.startsWith('Jenkinsfile'))){const source=readFileSync(new URL(name,directory),'utf8');assert.doesNotMatch(source,/new\s+groovy\.json\.(?:JsonSlurper|JsonSlurperClassic)/,name);}});
 
 test('明确批准的人员修订同时作用于目录与旧现场覆盖，不改其他经理',t=>{const f=setup(t),seed=directory();seed.people.next=person('新经理','next_id');seed.people.ops=person('实名运维','ops_id');seed.approvedCorrections={revision:'fixture-revision',people:['ops'],technicalManagers:[{from:'lead',to:'next',module:'fixture'}]};writeFileSync(f.seed,JSON.stringify(seed));prepareOpsDirectory({configDir:f.config,seedFile:f.seed,confirm:true});const live=mergeOpsDirectory({people:{ops:person('旧名字','ops_id')},owners:{produce:{technicalManager:'lead'},other:{technicalManager:'observer'}}},loadOpsDirectory(f.config));assert.equal(live.people.ops.name,'实名运维');assert.equal(live.owners.produce.technicalManager,'next');assert.equal(live.owners.other.technicalManager,'observer');});
+
+test('业务失败卡保留人工点击的未登记账号，其他插件账号不能代为接收',t=>{
+ const f=setup(t);
+ writeFileSync(path.join(f.config,'jenkins-ops.json'),JSON.stringify({kind:'wl-quality-jenkins-ops',jobMappings:{'produce/CHECK':{project:'produce'}},owners:{produce:{executor:'ops',technicalManager:'lead'}}}));
+ const text=JSON.stringify(card(f,{JOB_NAME:'produce/CHECK',WL_GATE_BUILD_USER_ID:'unmapped-user',WL_GATE_BUILD_USER_NAME:'未登记人员',BUILD_USER_ID:'ops',gitlabUserUsername:'ops'}));
+ assert.match(text,/unmapped-user/);assert.match(text,/未登记人员/);
+ assert.match(text,/lead_id/);assert.doesNotMatch(text,/ops_id/);assert.match(text,/提醒未完成/);
+});

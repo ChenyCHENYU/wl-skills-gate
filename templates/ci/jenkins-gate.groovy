@@ -4,6 +4,7 @@ def call(Map cfg) {
   def admission = null
   def cleanWorkspace = false
   def wiring = null
+  def evidencePublished = false
   withEnv(["WL_GATE_CLI=${cfg.gateRoot}/bin/wl-skills-gate.js", "WL_GATE_BINDINGS=${cfg.registry}"]) {
     try {
       stage('接入预检') { env.WL_GATE_PHASE = '接入预检';
@@ -78,7 +79,8 @@ node "$WL_GATE_CLI" jenkins verify-jobs --registry "$WL_GATE_BINDINGS" --job "$J
           env.WL_GATE_PHASE = '报告发布与结果通知'
           withEnv(["WL_APPROVED_GATE_CLI=${cfg.gateRoot}/bin/wl-skills-gate.js", "WL_QUALITY_REPORT_ARCHIVE_ROOT=${context.reportArchiveRoot}"]) {
             try {
-              load("${cfg.gateRoot}/templates/ci/jenkins-quality-report.groovy").call(readerCredentialId: context.reportReaderCredentialId)
+              def publication = load("${cfg.gateRoot}/templates/ci/jenkins-quality-report.groovy").call(readerCredentialId: context.reportReaderCredentialId)
+              evidencePublished = publication?.evidence?.status == 'accessible'
               // Quality reporting is event driven by this CHECK. It does not
               // require the optional cluster inventory or a polling scheduler.
               env.WL_GATE_FAILURE_KIND = 'quality'
@@ -106,7 +108,8 @@ node "$WL_GATE_CLI" jenkins notify-check --registry "$WL_GATE_BINDINGS" --config
           }
         }
       } finally {
-        if (cleanWorkspace) archiveArtifacts artifacts: 'quality-reports/**', allowEmptyArchive: true
+        if (cleanWorkspace && evidencePublished) archiveArtifacts artifacts: 'quality-reports/**', excludes: 'quality-reports/report-archives/**', allowEmptyArchive: true
+        else if (cleanWorkspace) archiveArtifacts artifacts: 'quality-reports/**', allowEmptyArchive: true
       }
     }
   }

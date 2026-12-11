@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateKeyPairSync, createHash, createHmac } from "node:crypto";
 import { signPlatformReceipt, ingestGovernance, ingestLifecycleGovernance, actionGovernance, reconcileGovernance, outboxGovernance, dispatchGovernance, migrateGovernanceConfig, governanceConfigIdentity, loadGovernanceConfig } from "../../lib/governance.js";
+import { feishuDestination } from "../../lib/feishu-destination.js";
 const digest = (x) => createHash("sha256").update(x).digest("hex");
 const hash = "a".repeat(64), sha = "b".repeat(40), now = Date.parse("2026-10-13T00:00:00Z");
 function fixture(t, type = "feishu") {
@@ -23,12 +24,12 @@ function fixture(t, type = "feishu") {
   writeFileSync(configFile, JSON.stringify(config));
   let count = 0;
   function receipt(payload, at = now) { const file = path.join(dir, `receipt-${count++}.json`); writeFileSync(file, JSON.stringify(signPlatformReceipt(payload, { privateKeyFile, issuer: "central", createdAt: new Date(at).toISOString() }))); return file; }
-  function ingest({ status = "blocked", findings = [{ fingerprint: digest("finding"), ruleId: "R", severity: "error", file: "src/Main.java", line: 1, status: "new" }], sequence = 1, eventId = `run-${sequence}`, at = now, mutate } = {}) {
+  function ingest({ status = "blocked", findings = [{ fingerprint: digest("finding"), ruleId: "R", severity: "error", file: "src/Main.java", line: 1, status: "new" }], sequence = 1, eventId = `run-${sequence}`, at = now, mutate, eventExtra } = {}) {
     const report = { schemaVersion: 1, run: { project: "demo", profile: "standard", startedAt: new Date(at).toISOString(), durationMs: 10, commitSha: sha, tool: "gate", eventId, sourceBound: true, sourceDigest: hash },
       policy: { policyHash: hash, ruleSetHash: hash, baselineHash: hash, waiversHash: hash, requiredCheckIds: ["CHECK"], enforceWarnings: false, checksSelected: 1, lockedToolVersions: { CHECK: "fixture@1" } },
       checks: [{ checkId: "CHECK", required: true, status: "ok", toolVersionVerified: true, toolVersion: "fixture@1" }], findings, counts: { blockingNew: status === "passed" ? 0 : findings.filter((f) => f.severity === "error").length }, decision: { status, reasons: [] } };
     mutate?.(report); const summaryFile = path.join(dir, `summary-${count++}.json`); writeFileSync(summaryFile, JSON.stringify(report));
-    const payload = { schemaVersion: 1, kind: "quality-event", eventId, project: "demo", scope: "full", sha, authorId: "author", sequence, pipelineId: `pipeline-${sequence}`, jobId: "job", jobStatus: status === "passed" ? "success" : "failed", reportHash: digest(readFileSync(summaryFile)), reportUrl: "https://quality.example.invalid/report", pipelineUrl: "https://quality.example.invalid/pipeline" };
+    const payload = { schemaVersion: 1, kind: "quality-event", eventId, project: "demo", scope: "full", sha, authorId: "author", sequence, pipelineId: `pipeline-${sequence}`, jobId: "job", jobStatus: status === "passed" ? "success" : "failed", reportHash: digest(readFileSync(summaryFile)), reportUrl: "https://quality.example.invalid/report", pipelineUrl: "https://quality.example.invalid/pipeline", ...eventExtra };
     return { ...ingestGovernance({ configFile, stateFile, eventFile: receipt(payload, at), summaryFile, now: at }), payload, summaryFile };
   }
   const base = { configFile, stateFile };
@@ -44,6 +45,37 @@ function fixture(t, type = "feishu") {
   };
   return { ...base, clock: () => 0, dir, config, receipt, ingest, state, issue, action, reconcile, env, verified };
 }
+for (const [name, native, same, expected, posts] of [
+  ["same endpoint sent", "sent", true, "delivered", 0],
+  ["same endpoint unknown", "unknown", true, "native-delivery-unknown", 0],
+  ["distinct endpoint", "sent", false, "delivered", 1],
+  ["known rejected", "rejected", true, "delivered", 1]
+]) test(`中央检查通知 ${name} 按固定目标收敛`, async (t) => {
+  const f = fixture(t);
+  f.config.people = { author:{name:"测试执行人",roles:[]} };
+  f.config.projects.demo.scopes.full.notification = { channel:"group", surface:"ci-summary", branch:"sit", requireResolvedFindings:true };
+  writeFileSync(f.configFile, JSON.stringify(f.config));
+  const destination = same ? f.env.GROUP_WEBHOOK : "https://open.feishu.cn/open-apis/bot/v2/hook/other-fixture-key";
+  const ingest = (sequence, eventStatus = native) => f.ingest({ sequence, eventExtra:{
+    ref:"origin/sit", pipelineId:"fixed-run", notification:{ status:eventStatus, providerAccepted:eventStatus === "sent",
+      mentionMappingComplete:false, destinationFingerprint:feishuDestination(destination).fingerprint }
+  } });
+  ingest(1);
+  let network = 0;
+  const options = { ...f, send:true, now, fetchImpl: async (url, opts) => {
+    network++; assert.equal(url,f.env.GROUP_WEBHOOK); assert.equal(opts.method,"POST");
+    return new Response(JSON.stringify({ code:0 }));
+  } };
+  const first = await dispatchGovernance(options);
+  assert.equal(first.results[0].status, expected);
+  assert.equal(network, posts);
+  assert(!readFileSync(f.stateFile,"utf8").includes("/hook/"));
+  ingest(2,"rejected");
+  const again = await dispatchGovernance(options);
+  assert.equal(again.results[0].status,"duplicate-suppressed");
+  assert.equal(network,posts);
+});
+
 test("经理本人提交同步人必须登记且不能误配为经理本人，通知配置不增加审批人", (t) => {
   const f = fixture(t), c = f.config, project = c.projects.demo;
   project.technicalManager = "manager"; project.managerSubmissionNotify = "observer";
@@ -59,6 +91,17 @@ test("正式摄入按event去重，拒绝同编号冲突；旧轮次不回写当
   assert.equal(ingestGovernance({ ...f, eventFile: f.receipt(run.payload), summaryFile: run.summaryFile, now }).status, "duplicate");
   assert.throws(() => ingestGovernance({ ...f, eventFile: f.receipt({ ...run.payload, sequence: 3 }), summaryFile: run.summaryFile, now }), /内容冲突/);
   assert.equal(f.ingest({ sequence: 1, status: "passed", findings: [] }).status, "stale"); assert.equal(f.issue().status, "open");
+});
+test("已核验的独立CHECK记录运行事实，避免漏跑误报，仍保留原问题状态",t=>{
+  const f=fixture(t); f.ingest();
+  const options={status:"passed",sequence:2,findings:[]}, failed={jobStatus:"failed",jenkinsResult:"UNSTABLE",
+    source:{system:"jenkins",recordId:"pipeline-2",recordHash:hash,url:"https://quality.example.invalid/pipeline"}};
+  assert.throws(()=>f.ingest({...options,eventExtra:failed}),/平台实际作业状态/);
+  const independentCheck={status:"passed",receiptSha256:hash,buildAuthorized:false};
+  assert.throws(()=>f.ingest({...options,eventExtra:{...failed,independentCheck:{...independentCheck,buildAuthorized:true}}}),/平台实际作业状态/);
+  assert.equal(f.ingest({...options,eventExtra:{...failed,independentCheck}}).status,"ingested");
+  assert.equal(f.issue().status,"open");
+  assert.equal(f.reconcile([{project:"demo",scope:"full",sha,sequence:2,pipelineId:"pipeline-2",dueAt:new Date(now).toISOString(),pipelineUrl:failed.source.url}]).missing,0);
 });
 test("篡改receipt或报告字节、过期receipt均拒绝", (t) => {
   const f = fixture(t), r = f.ingest();

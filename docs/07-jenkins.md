@@ -20,13 +20,19 @@ node('wl-quality-router') { load('/opt/wl-quality/gate-validation/jenkins/entry.
 
 正常接入先运行编号脚本，再由自动创建的`wl-quality-doctor`验环境与机器人。若要在安装Gate前先验证失败通知，使用交付包`验收/环境与飞书验证.Jenkinsfile`：首次默认环境检查；后续在参数化构建中勾选`TEST_NOTIFICATION`可只测消息。自检使用 Python3 标准库；即使 Node 或 Gate 缺失，也能记录失败并尝试签名通知。安装自动记录实际Node目录，服务器公共入口、命令别名及任务子进程统一使用该目录；其他节点路径不同时，在该节点设置受控`WL_NODE_BIN_DIR`。无需修改受控脚本，不能在自检与构建中各选一套运行时。
 
-生成的业务入口与辅助任务均先自检，再执行业务操作。异常处理使用流水线机器人凭据 `wl-feishu-ci-webhook`、`wl-feishu-ci-signing-secret`；凭据只在通知阶段绑定。缺凭据、缺 Python3、网络失败不会把原失败变成成功，也不假报送达。普通代码质量阻断由中央质量卡片通知，避免再发一张环境异常卡片；报告发布失败仍单独报执行异常。
+生成的业务入口与辅助任务均先自检，再执行业务操作。流水线机器人凭据 `wl-feishu-ci-webhook`、`wl-feishu-ci-signing-secret` 只在通知阶段绑定。普通代码质量阻断使用检查卡片，节点或发布故障使用执行异常卡片。中央对已有直发回执的同一构建和相同机器人地址去重。直发状态未知时保留待核对记录，群内核实后再决定是否补发。不同机器人地址仍按批准渠道处理。
 
 新接入的五类任务共用同一个本地入口：节点自检、接线核验、中央调度、独立Review签发、批量接入维护。旧内嵌模板由`lib/jenkins-bootstrap.js`保留兼容，不能直接复制含`__WL_*__`的源模板。签发节点保持隔离。
 
 底层CLI入口为 `node <gateHome>/bin/wl-skills-gate.js`；日常接入使用生成的一行Pipeline，正式准入由包内执行。
 
 中央调度模板显式绑定四项 Secret text：`wl-feishu-ci-webhook` → `WL_FEISHU_CI_WEBHOOK`、`wl-feishu-ci-signing-secret` → `WL_FEISHU_CI_SECRET`，项目机器人对应 `wl-feishu-project-webhook` / `wl-feishu-project-signing-secret` → `WL_FEISHU_PROJECT_WEBHOOK` / `WL_FEISHU_PROJECT_SECRET`。绑定名与治理配置保持一致；节点自检可用 `TEST_NOTIFICATION` 单独测试流水线机器人，不执行质量或构建动作。中央调度先执行同凭据上下文的只读中央预检，通过后才采集发送。中央任务另绑定`wl-jenkins-ci-readonly`、`wl-ci-review-readonly-token`、`wl-jenkins-build-dispatch`与`wl-quality-sso-client-secret`，分别注入CI读取、GitLab身份读取、批准续建及SSO预检变量。事件签名与身份服务按批准配置挂载并独立运行；代码执行和正式Review签名私钥不混入中央采集任务。
+
+### 核对业务 CHECK 通知
+
+人工点击构建时，流水线按该次 Jenkins 记录的点击账号匹配执行人，并从项目责任表匹配技术经理。执行人缺少已验证的飞书身份时，卡片显示该账号和待办，同时提醒已匹配的技术经理。回执 `providerAccepted` 表示机器人接口接收，`mentionRoles.executor` 和 `mentionRoles.technicalManager` 分别给出两个角色的映射状态。实际群和可见性由成员现场核对。
+
+中央配置目录中的 `check-notification-state/` 保存每次 CHECK 和通知目的地的发送记录，请随中央配置备份。重复处理同一构建时复用原回执。历史版本只保留最近 20 次尝试，超出该范围的旧构建若缺少回执，先在原构建归档和群里核对送达情况。
 
 ## 批量接入：一次安装，一个维护入口
 
@@ -72,6 +78,8 @@ node('wl-quality-router') { load('/opt/wl-quality/gate-validation/jenkins/entry.
 工程侧交付固定中央配置，运维只启动一个调度器。参考[TEST自动执行配置](../templates/platform/automation-config.jenkins-test.json)、[CHECK来源](../templates/platform/ci-source.jenkins-test.json)与[BUILD来源](../templates/platform/ci-source.jenkins-build.json)；批量接入自动同步作业摘要，单任务排查可用菜单8只读核验。模板占位不能验收。
 
 - CHECK来源登记`buildDispatch`（受控登记路径和bindingId）及正式Review订阅。签发后自动核对当前分支HEAD、同范围正式Review和实际BUILD入口；传入获批SHA/追踪ID。队列/构建记录对账恢复，未知结果保留告警，不盲重发。
+- 自动续建台账 v2 按批准的 BUILD 登记、公共入口和 CI 来源核验。增删其他项目的有效 CHECK 后，已排队或结果未知的请求按原 ID 继续对账。修改本项目的构建目标或信任后，先核对原队列并办理批准变更。
+- 老台账第一次运行会在持锁期间原地迁移。原登记内容一致时自动完成。如果只变动过其他项目，将原批准登记的完整文件按提示复制到同一台账目录的 `dispatch-registry-v1.json`，再运行同一入口。程序核对原文件摘要及该 BUILD 的批准内容后迁移，保留每笔请求。备份缺失或目标发生变化时，保留台账并交工程维护者核对。
 - 同scope的BUILD来源登记固定`buildResultPath`与制品ZIP，无`qualitySummary`及部署环境；必须关联该CHECK的续建任务，不能跳过九维Review。成功后仍不表示部署或问题关闭。单ZIP上限256MiB/5000文件，超过时明确失败，拆分批准构建范围。
 - `scopes.<scope>.notification`固定`channel`、`surface`、`branch`与严格清零；批准的验证分支再设`validationBranch: true`。可绑定范围技术经理，项目/CI机器人按范围分流，首次发现一轮一张卡，最多3项预览。原生彩色数量、@与恢复复用中央可靠待发箱；旧台账不能直接改身份配置。
 
@@ -146,9 +154,13 @@ node('wl-quality-router') { load('/opt/wl-quality/gate-validation/jenkins/entry.
 
 ## 报告发布与人员识别
 
-新薄入口的CHECK自动调用固定[报告发布脚本](../templates/ci/jenkins-quality-report.groovy)，检查结束即发布完整九维HTML，不等构建/部署。BUILD输出本轮准入、`build-result.json`和实际`business-artifacts.zip`，非空归档后由中央独立采集，单独生成构建事实；不复用CHECK报告冒充BUILD扫描。包从受控登记读取工作区外持久卷和报告读取凭据，无需逐Job拼发布变量。旧发布模板只有实际生成本轮原始报告时，才使用它的报告发布阶段。
+新薄入口的CHECK自动调用固定[报告发布脚本](../templates/ci/jenkins-quality-report.groovy)，检查结束即发布九维在线概览和同轮完整 JSON 证据。BUILD输出本轮准入、`build-result.json`和实际`business-artifacts.zip`，非空归档后由中央独立采集，单独生成构建事实；不复用CHECK报告冒充BUILD扫描。包从受控登记读取工作区外持久卷和报告读取凭据，无需逐Job拼发布变量。旧发布模板只有实际生成本轮原始报告时，才使用它的报告发布阶段。
 
-脚本先保存不可变 HTML/JSON 到持久卷，再用 HTML Publisher 保留本次构建报告，最后认证回查页面与文件摘要。中央采集配置的 `reportPublication.manifestPath` 指向 `quality-reports/report-publication.json`，重新核验同作业、同 SHA、同阶段和在线 HTML，才能生成群内详情链接。发布失败仍归档原始检查证据，不能发送失效按钮或当作质量通过。
+脚本先保存不可变 HTML/JSON 到持久卷，再用 HTML Publisher 保留本次构建报告。发布验收用批准的只读账号回查概览与完整 JSON 的字节摘要。流水线通知重验同轮概览及发布回执，首次验收已通过的完整 JSON 无需重复下载。中央采集配置的 `reportPublication.manifestPath` 指向 `quality-reports/report-publication.json`。中央独立回查同轮概览及完整 JSON，通过后才生成详情按钮。发布未验证时保留原始检查结果，卡片提供「本轮构建」入口。
+
+中央根据公共入口原件和本轮 CHECK 回执记录扫描结论，同时保留 Jenkins 运行、报告发布及飞书接收和 @ 映射状态。Jenkins 整体失败或不稳定时，扫描通过记录仍须与当前 Job、提交及原始工件一致。Review 和构建准入继续按独立阶段核验。运维对账优先读取同轮小回执，旧归档仅有完整 JSON 时按原方式查询。
+
+详情暂不可读时，中央在原采集后 23 小时内重验同一构建的发布清单、HTML 和完整证据。通过后追加独立签名的补验记录，并更新尚未投递的卡片视图。已经投递的卡片保留本轮构建入口。补验沿用原报告与提交，无需重跑扫描。超过窗口的待办记为已超时，保留 Jenkins 本轮入口和原始记录。网页与直发卡片复用同轮冻结的比较基线，较晚完成的旧构建仍按自己的对照版本展示。
 
 `keepAll` 不保护被删除的整次构建。米传/运维需为报告所依附的构建记录设置保留策略，并独立备份持久卷；清理大体积业务制品时不能一并删除仍在有效期内的报告链接。服务只读账号验证通过后，仍用普通群成员账号验收访问权限。Jenkins 对外 URL、`BUILD_URL`、`JENKINS_URL` 应统一为批准的 HTTPS 入口；页面样式使用受控资源域，不关闭全局 CSP。
 
