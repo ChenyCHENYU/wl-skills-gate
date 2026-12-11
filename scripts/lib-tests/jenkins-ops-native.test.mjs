@@ -122,7 +122,9 @@ test('承接仅启动持久claim给出的CHECK，启动后记录实际编号，�
   }
   assert.doesNotMatch(helper, /review-publish|jenkins (?:admit|build)|\/buildWithParameters/);
   assert.match(helper, /archiveArtifacts/);
-  assert.match(opsMethod(native()), /wlOpsContinue\(cfg,\s*summary\)/);
+  const inventory=opsMethod(native());
+  assert.match(inventory,/if \(params\.PERMIT_CHECK_DISPATCH == true && fileExists\('wl-ops-public\/summary\.json'\)\)[\s\S]+wlOpsContinue\(cfg,\s*summary\)/);
+  assert.match(native(),/name: 'PERMIT_CHECK_DISPATCH', defaultValue: false/);
 });
 
 test('人工终止不继续检出，通知凭据失败仍保留无发送汇总与归档', () => {
@@ -146,7 +148,7 @@ def loader = new GroovyClassLoader()
 def interruptedClass = loader.parseClass('package org.jenkinsci.plugins.workflow.steps; class FlowInterruptedException extends Exception { FlowInterruptedException(String message) { super(message) } }')
 def parser = loader.parseClass('package groovy.json; class JsonSlurperClassic { static Map values=[:]; def parseText(String text) { assert values.containsKey(text):text; return values[text] } }')
 def source = new File(args[0]).text
-for (def mode in ['normal', 'no-bot', 'interrupted', 'claim-failure', 'claim-missing', 'claim-unknown', 'already-started', 'ack-failure']) {
+for (def mode in ['observe-only', 'normal', 'no-bot', 'interrupted', 'claim-failure', 'claim-missing', 'claim-unknown', 'already-started', 'ack-failure']) {
   def events=[], files=[:], env=[:], currentBuild=[:], working=[], credentials=0, builds=0, cleanups=0, startedKeys=[], acknowledgedKeys=[]
   def multi=mode in ['claim-failure', 'claim-missing', 'claim-unknown', 'ack-failure']
   def inventory=[runId:'fixture-run', jobsDiscovered:2, targets:[[key:'a'*24, checkoutAllowed:true, branch:'test', repository:'https://gitlab.example.invalid/group/produce.git', credentialId:'scm'],[key:'b'*24, checkoutAllowed:false, branch:null]]]
@@ -155,7 +157,7 @@ for (def mode in ['normal', 'no-bot', 'interrupted', 'claim-failure', 'claim-mis
   def claim=[status:'claimed', job:'produce/CHECK', sha:'c'*40, dispatchId:'ops-fixture-approved-check']
   def nextClaim=[status:'claimed', job:'produce/NEXT-CHECK', sha:'d'*40, dispatchId:'ops-fixture-next-check']
   parser.values=[inventory:inventory, summary:summary, claim:claim, nextClaim:nextClaim, unknown:[status:'unknown',reason:'fixture start unknown'], already:[status:'already-started',job:'produce/CHECK']]
-  Binding binding=new Binding([env:env, params:[:], currentBuild:currentBuild])
+  Binding binding=new Binding([env:env, params:[PERMIT_CHECK_DISPATCH:mode!='observe-only'], currentBuild:currentBuild])
   def shell=new GroovyShell(loader,binding)
   binding.setVariable('pwd',{->'/workspace'})
   binding.setVariable('dir',{location,body->working<<location;try{return body()}finally{working.remove(working.size()-1)}})
@@ -219,9 +221,13 @@ for (def mode in ['normal', 'no-bot', 'interrupted', 'claim-failure', 'claim-mis
   def script=shell.parse(source,'native_ops.groovy');script.run()
   def failure=null
   try{script.wlOpsRun([gateRoot:'/fixed/gate',clusterFile:'/controlled/cluster.json'])}catch(Exception expected){failure=expected}
-  assert events.contains('inventory')&&events.contains('finish')&&events.contains('archive')
+  assert events.contains('inventory')&&events.contains('archive')
+  assert events.contains('finish')==(mode!='interrupted')
   assert credentials==0
-  if(mode=='normal'){
+  if(mode=='observe-only'){
+    assert failure==null:failure
+    assert builds==0&&!events.contains('claim')&&events.count('inspect')==2
+  }else if(mode=='normal'){
     assert failure==null:failure
     assert builds==1&&events.indexOf('claim')<events.indexOf('CHECK-start')&&events.indexOf('CHECK-start')<events.indexOf('ack')
     assert events.count('inspect')==2

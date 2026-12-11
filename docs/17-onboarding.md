@@ -136,7 +136,7 @@ Jenkins每条分支提供批准ref/jobPath/jobConfigHash，有上游作者关联
 |---|---|
 | 安装当前固定Gate，在项目登记配置`reportArchiveRoot`与`reportReaderCredentialId` | 包自动选择固定发布脚本并绑定变量，业务候选不能替换；不用逐Job拼装发布步骤 |
 | 预建工作区外的报告持久卷，启用 HTML Publisher | 包将登记目录绑定为`WL_QUALITY_REPORT_ARCHIVE_ROOT`；按项目、阶段、事件/SHA及内容摘要留存 HTML/JSON，复扫新增归档，历史报告不被覆盖 |
-| 只读凭据 `wl-quality-report-reader` 与报告任务读取权限 | 发布后回查固定 HTTPS URL、HTML 类型及文件摘要；登录页、403、旧报告或篡改均不发送详情按钮 |
+| 只读凭据 `wl-quality-report-reader` 与报告任务读取权限 | 发布后回查固定 HTTPS URL、概览和完整 JSON 摘要；登录页、403、旧报告或篡改均不发送详情按钮 |
 
 鉴权账号只用于查询，不作为所有构建的触发人。人工构建的实际触发人来自 Jenkins `UserIdCause`；提交作者、GitLab 合并申请作者和合并执行人分别关联本次 SHA 与真实记录。Git 作者姓名/邮箱只作为元数据，不能充当已认证责任身份；没有唯一身份时登记待核实，不能默认填鉴权账号。中央人员表再关联技术经理、飞书 ID；无需收集每位开发者的 Token。Jenkins配置批准的`actorSource`后，自动触发和手动重建都核验真实GitLab合并关联，点击构建的人单独保留在`triggerSource`；关联缺失时拒绝退回点击人。未配置上游关联的旧入口仍含触发人语义，不能作为源码作者的正式Review归属依据。
 

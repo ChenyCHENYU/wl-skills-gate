@@ -5,7 +5,8 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { generateKeyPairSync, createHash } from "node:crypto";
 import { automationTick, loadAutomationConfig } from "../../lib/automation.js";
-import { readGovernanceState } from "../../lib/governance.js";
+import { readGovernanceState, readBuildPublicationRepair } from "../../lib/governance.js";
+import { archiveQualityReport } from "../../lib/report-publication.js";
 const hash = (v) => createHash("sha256").update(v).digest("hex"), pin = "a".repeat(64), sha = "b".repeat(40), origin = "https://ci.example.invalid", now = Date.parse("2026-10-15T03:00:00Z");
 const write = (file, value) => writeFileSync(file, JSON.stringify(value, null, 2) + "\n");
 function fixture(t) {
@@ -51,6 +52,59 @@ test('纯CHECK来源可以不声明发布环境，不产生虚假的构建或部
   const result=await f.tick();assert.equal(result.status,'ok',JSON.stringify(result.errors));
   assert.equal(Object.values(f.state().events).filter(e=>e.kind==='quality-event').length,1);
   assert.equal(Object.values(f.state().lifecycles).filter(e=>e.category==='build'||e.category==='deploy').length,0);
+});
+test("报告恢复后中央只补验同轮归档，不重新采集或补发已投递卡片", async t => {
+  const f=fixture(t), source=f.config.sources[0], jobPath="project/check", route="/job/project/job/check/45/", buildUrl=origin+route;
+  const summaryPath="quality/summary.json", manifestPath="quality/publication.json";
+  const config = { schemaVersion:1, system:"jenkins", project:"demo", scope:"full", baseUrl:origin, tokenEnv:"TOKEN", userEnv:"CI_USER",
+    ref:"origin/uat", jobPath, jobConfigHash:hash("<flow-definition/>"), requiredJobs:[jobPath],
+    artifacts:{job:jobPath,paths:[summaryPath,manifestPath]}, qualitySummary:summaryPath,reportPublication:{manifestPath} };
+  write(f.ciFile,config); delete source.manifestPath; delete source.environment; write(f.configFile,f.config);
+  const g=JSON.parse(readFileSync(f.config.governanceConfigFile));
+  g.people={owner:{name:"测试执行人",roles:[]}};
+  g.projects.demo.scopes.full.notification={channel:"group",surface:"ci-summary",branch:"uat",requireResolvedFindings:true}; write(f.config.governanceConfigFile,g);
+  const summary={schemaVersion:1,run:{project:"demo",profile:"standard",stage:"ci",commitSha:sha,eventId:"report-45",startedAt:"2026-10-15T01:00:00Z", durationMs:1,tool:"gate",sourceBound:true, sourceDigest:pin},
+    policy:{policyHash:pin,ruleSetHash:pin,baselineHash:pin,waiversHash:pin,requiredCheckIds:["CHECK"],checksSelected:1,lockedToolVersions:{CHECK:"fixture@1"}},
+    checks:[{checkId:"CHECK",required:true,status:"ok",toolVersionVerified:true,toolVersion:"fixture@1"}],findings:[],counts:{blockingNew:0},decision:{status:"passed",reasons:[]}};
+  const publication=archiveQualityReport({input:{summary,dimensions:[]},outDir:path.join(f.dir,"published"),jenkinsBuildUrl:buildUrl,publicationOverview:true});
+  let recovered=false, listed=true, posts=0, summaryReads=0, evidenceReads=0;
+  const build={number:45,building:false,result:"SUCCESS",actions:[{lastBuiltRevision:{SHA1:sha,branch:[{name:"origin/uat",SHA1:sha}]}}],
+    artifacts:[summaryPath,manifestPath].map(relativePath=>({relativePath}))};
+  const fetchImpl=async (raw, init)=>{
+    if(init.method==="POST") { posts++; return new Response('{"code":0}'); }
+    assert.equal(init.method,"GET");
+    const url=new URL(raw);
+    if(raw===publication.reportUrl)return new Response(readFileSync(publication.entryFile),{headers:{"content-type":"text/html"}});
+    if(raw===new URL('report.css',publication.reportUrl).href)return new Response(readFileSync(path.join(publication.archiveDir,'report.css')),{headers:{'content-type':'text/css'}});
+    if(raw===publication.evidenceUrl){ evidenceReads++; return new Response(readFileSync(path.join(publication.archiveDir,"quality-summary.json")),
+      {status:recovered?200:404,headers:{"content-type":"application/json"}}); }
+    if(url.pathname.endsWith("/config.xml"))return new Response("<flow-definition/>");
+    if(url.pathname===route+"api/json")return new Response(JSON.stringify(build));
+    if(url.pathname===route+"artifact/"+manifestPath)return new Response(JSON.stringify(publication));
+    if(url.pathname===route+"artifact/"+summaryPath){ summaryReads++; return new Response(JSON.stringify(summary)); }
+    throw Error("Fixture route not registered");
+  };
+  const run={runId:45,sha,ref:"origin/uat",pipelineUrl:buildUrl,dueAt:new Date(now+60_000).toISOString(),terminal:true,authorId:"owner",observedRevision:pin};
+  const discoverImpl=async()=>({runs:listed?[run]:[],watermark:new Date(now).toISOString(),highWatermarkRunId:45});
+  const options={ configFile:f.configFile, env:{TOKEN:"fixture-token",CI_USER:"reader",GROUP_WEBHOOK:"https://open.feishu.cn/open-apis/bot/v2/hook/demo-fixture",GROUP_SECRET:"fixture-secret"},
+    fetchImpl,discoverImpl,send:true,now };
+  const first=await automationTick(options);
+  assert.equal(first.status,"ok",JSON.stringify(first.errors)); assert.equal(first.sources[0].collected,1); assert.equal(posts,1);
+  const progress=Object.values(f.progress().runs["demo-full:45"].revisions)[0], original=readFileSync(progress.collection.sourceFile);
+  recovered=true; listed=false;
+  const second=await automationTick({...options,now:now+61_000});
+  assert.equal(second.sources[0].collected,0);
+  assert.deepEqual(second.sources[0].publicationRepairs,[{runId:"45",status:"repaired",reportUrl:publication.reportUrl}]);
+  assert.equal(posts,1); assert.equal(summaryReads,1); assert.equal(evidenceReads,2);
+  assert.deepEqual(readFileSync(progress.collection.sourceFile),original);
+  const state=f.state(), qualityEvents=Object.values(state.events).filter(event=>event.kind==="quality-event");
+  assert.equal(qualityEvents.length,1); assert.equal(qualityEvents[0].reportUrl,buildUrl);
+  assert.equal(Object.values(state.publicationRepairs)[0].reportUrl,publication.reportUrl);
+  const query={automationConfigFile:f.configFile,project:'demo',scope:'full',sha,build:'45',buildUrl,reportHash:qualityEvents[0].reportHash,scanEventId:'report-45'};
+  assert.equal(readBuildPublicationRepair(query).archiveId,publication.archiveId);
+  for(const changed of [{build:'44'},{scanEventId:'other'},{reportHash:'e'.repeat(64)}])assert.equal(readBuildPublicationRepair({...query,...changed}),undefined);
+  await automationTick({...options,now:now+125_000});
+  assert.equal(evidenceReads,2); assert.equal(posts,1);
 });
 test('真实构建来源仍强制发布环境，不能因CHECK兼容而接受test或缺失环境',t=>{
   const f=fixture(t);delete f.config.sources[0].environment;write(f.configFile,f.config);assert.throws(()=>loadAutomationConfig(f.configFile),/构建目标环境/);

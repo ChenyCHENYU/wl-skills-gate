@@ -32,7 +32,7 @@ async function setup(t) {
   const reports = path.join(options.configDir, 'ops-state/runs');
   const save = value => put(reports, value.runId + '/report.json', value);
   save(report);
-  const runs = new Map(), summaries = new Map(), calls = [];
+  const runs = new Map(), summaries = new Map(), checkReceipts = new Map(), calls = [];
   let failReads = false;
   const response = data => new Response(JSON.stringify(data));
   const fetchImpl = async (url, request = {}) => {
@@ -47,13 +47,15 @@ async function setup(t) {
     if (u.pathname.endsWith('/api/json')) return response({ builds: [...runs.values()].sort((a, b) => b.number - a.number).slice(0, 25) });
     const artifact = /\/([0-9]+)\/artifact\/quality-reports\/quality-summary\.json$/.exec(u.pathname);
     if (artifact) return summaries.has(artifact[1]) ? response(summaries.get(artifact[1])) : new Response('', { status: 404 });
+    const receipt = /\/([0-9]+)\/artifact\/quality-reports\/ci-integration\/check-receipt\.json$/.exec(u.pathname);
+    if (receipt) return checkReceipts.has(receipt[1]) ? response(checkReceipts.get(receipt[1])) : new Response('', { status: 404 });
     throw Error('unexpected Jenkins route');
   };
   const args = { clusterFile: installed.clusterFile, runId: report.runId, key: project.key, env, fetchImpl };
   const stateFile = path.join(options.configDir, 'ops-state/checks.json');
   const state = () => read(stateFile), current = () => Object.values(state().claims)[0];
   const run = (number, claim, extra = {}) => ({ number, building: false, result: 'SUCCESS', actions: [{ parameters: [{ name: 'WL_GATE_DISPATCH_ID', value: claim.dispatchId }, { name: 'WL_REVIEW_SHA', value: claim.sha }] }], artifacts: [], ...extra });
-  return { ...f, args, report, project, options, binding, reports, save, stateFile, state, current, runs, summaries, calls, run, xml: () => xml, setXml: value => { xml = value; }, setFailReads: value => { failReads = value; } };
+  return { ...f, args, report, project, options, binding, reports, save, stateFile, state, current, runs, summaries, checkReceipts, calls, run, xml: () => xml, setXml: value => { xml = value; }, setFailReads: value => { failReads = value; } };
 }
 
 test('首次claim持久保存唯一dispatch和候选SHA；ack实际编号幂等，运行中和成功跨轮不重复', async t => {
@@ -151,6 +153,19 @@ test('真实质量发现失败不自动重刷；报告下载失败不能冒充�
   assert.equal((await claimOpsCheck(f.args)).status, 'quality-failed');
   assert.equal((await claimOpsCheck({ ...f.args, retryKnownFailure: true })).status, 'quality-failed');
   assert.equal(f.current().attempt, 1);
+});
+test('运维对账读同轮小回执，无需下载可能超限的原始证据',async t=>{
+ const f=await setup(t),claim=await claimOpsCheck(f.args), number='23';
+ await acknowledgeOpsCheck({...f.args,buildNumber:number});
+ f.runs.set(number,f.run(Number(number),claim,{result:'FAILURE',artifacts:[{relativePath:'quality-reports/quality-summary.json'},{relativePath:'quality-reports/ci-integration/check-receipt.json'}]}));
+ const buildUrl=new URL(claim.job.split('/').map(part=>'job/'+encodeURIComponent(part)).join('/')+'/'+number+'/',f.options.jenkinsOrigin).href;
+ const receipt={schemaVersion:1,kind:'wl-quality-check-receipt',project:f.project.project,scope:f.project.scope,branch:f.project.branch,sha:claim.sha,
+  job:claim.job,buildNumber:number,buildUrl,eventId:'fixture-event',sourceDigest:'2'.repeat(64),summarySha256:'3'.repeat(64),checkExitCode:1,approved:false};
+ f.checkReceipts.set(number,{...receipt,buildNumber:'22'});
+ assert.equal((await claimOpsCheck(f.args)).status,'failed-needs-confirmation');
+ f.checkReceipts.set(number,receipt);
+ assert.equal((await claimOpsCheck(f.args)).status,'quality-failed');
+ assert.equal(f.calls.some(url=>url.endsWith('/quality-summary.json')),false);
 });
 test('不完整质量结果只读留待确认，明确非代码执行失败才可自动复检', async t => {
   const f = await setup(t), claim = await claimOpsCheck(f.args);

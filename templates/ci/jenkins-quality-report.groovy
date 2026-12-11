@@ -29,7 +29,7 @@ def call(Map cfg = [:]) {
   '''
   def publication = readJSON(file: 'quality-reports/report-publication.json', returnPojo: true)
   def retained = readJSON(file: 'quality-reports/report-retention.json', returnPojo: true)
-  if (publication.archiveId != retained.archiveId || publication.htmlSha256 != retained.htmlSha256) error('持久归档与待发布报告不一致')
+  if (publication.archiveId != retained.archiveId || publication.htmlSha256 != retained.htmlSha256 || publication.summarySha256 != retained.summarySha256) error('持久归档与待发布报告不一致')
   // A message links to this specific build. Keep its published HTML and logs
   // when the job's normal "last N builds" discarder runs.
   currentBuild.keepLog = true

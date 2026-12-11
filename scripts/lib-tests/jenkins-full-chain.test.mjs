@@ -12,6 +12,7 @@ import {planJenkinsBinding,digest,renderJenkinsEntry} from '../../lib/jenkins-in
 import {publishReviewAuthorizations} from '../../lib/review-publish.js';
 import {dispatchApprovedBuilds} from '../../lib/jenkins-dispatch.js';
 import {selectReleaseReview} from '../../lib/release-review.js';
+import {stableStringify} from '../../lib/util.js';
 import {archiveQualityReport,verifyPublishedQualityReport} from '../../lib/report-publication.js';
 import {signPlatformReceipt,ingestGovernance,ingestLifecycleGovernance,readGovernanceState,dispatchGovernance,outboxGovernance} from '../../lib/governance.js';
 import {collectCiSource} from '../../lib/ci-source.js';
@@ -182,4 +183,95 @@ test('正式Review被当前CI失联或原始文件变化阻断；续建在POST�
   assert.equal((await c.dispatch()).reused.length,1);assert.equal(c.posts.length,1);
   const formal=json(path.join(c.publicationDir,readdirSync(c.publicationDir).find(n=>n.endsWith('.json'))));
   writeFileSync(formal.recordFile,'{}');assert.equal((await c.dispatch()).status,'attention');assert.equal(c.posts.length,1);
+});
+
+
+test('BUILD 续建保留旧请求；其他项目 CHECK 变更后仍按原 ID 对账', async t => {
+  const c = await chain(t);
+  await c.approve();
+  c.transport('unknown');
+  const first = await c.dispatch({afterStage:async stage => {
+    if (stage === 'build-dispatch-prepared') await assert.rejects(c.dispatch(), /活锁/);
+  }});
+  assert.equal(first.unknown.length, 1);
+  const id = first.unknown[0];
+  const stateFile = path.join(c.j.base, 'automation/build-dispatch/check/dispatch-state.json');
+  const backupFile = path.join(path.dirname(stateFile), 'dispatch-registry-v1.json');
+  const registryFile = c.j.registryFile;
+  const config = {registryFile, bindingId:c.j.seed.binding.id};
+  const original = readFileSync(registryFile);
+  const makeLegacy = () => {
+    const ledger = json(stateFile);
+    write(stateFile, {schemaVersion:1,requests:ledger.requests,binding:digest(stableStringify({
+      config, ciConfigFile:c.f.ciConfigFile, registryHash:digest(original)
+    }))});
+  };
+  // Read v1 while the original registry is still deployed.
+  makeLegacy();
+  assert.deepEqual((await c.dispatch()).reused,[id]);
+  assert.equal(json(stateFile).schemaVersion,2);
+  assert.equal(json(stateFile).requests[id].status,'queued');
+  makeLegacy();
+  const oldLedger = readFileSync(stateFile);
+  const registry = JSON.parse(original);
+  const sibling = {...registry.bindings[0],id:'other',project:'other',jobs:{check:'other/CHECK'}};
+  delete sibling.build;
+  delete sibling.review;
+  registry.bindings.unshift(sibling);
+  write(registryFile,registry);
+  await assert.rejects(c.dispatch(), /原批准登记文件/);
+  writeFileSync(backupFile,readFileSync(registryFile));
+  await assert.rejects(c.dispatch(), /备份与旧续建台账摘要不符/);
+  assert.deepEqual(readFileSync(stateFile),oldLedger);
+
+  writeFileSync(backupFile,original);
+  assert.deepEqual((await c.dispatch()).reused,[id]);
+  const migrated = json(stateFile);
+  assert.equal(migrated.schemaVersion,2);
+  assert.equal(migrated.legacyBinding,JSON.parse(oldLedger).binding);
+  assert.deepEqual(migrated.requests[id],JSON.parse(oldLedger).requests[id]);
+
+  c.queues.length=0;
+  sibling.jobs.check='other/renamed-CHECK';
+  write(registryFile,registry);
+  assert.deepEqual((await c.dispatch()).unknown,[id]);
+  const beforeChange = readFileSync(stateFile);
+  registry.bindings[1].jobs.build='produce/other-BUILD';
+  write(registryFile,registry);
+  const forbidRequest=async()=>assert.fail('变更批准范围时不能联网');
+  await assert.rejects(c.dispatch({fetchImpl:forbidRequest}), /续建批准配置已变化/);
+  writeFileSync(registryFile,original);
+  const ci=json(c.f.ciConfigFile);
+  ci.projectId+=1;
+  write(c.f.ciConfigFile,ci);
+  await assert.rejects(c.dispatch({fetchImpl:forbidRequest}), /续建批准配置已变化/);
+  assert.deepEqual(readFileSync(stateFile),beforeChange);
+  assert.equal(c.posts.length,1);
+});
+
+test('派发前复核精确 BUILD 登记；无关变更可继续，目标变更保留原请求',async t=>{
+  const c=await chain(t);
+  await c.approve();
+  const registry=json(c.j.registryFile);
+  const moveTarget=await c.dispatch({afterStage:stage=>{
+    if(stage==='build-dispatch-prepared'){
+      const changed=structuredClone(registry);
+      changed.bindings[0].jobs.build='produce/renamed-BUILD';
+      write(c.j.registryFile,changed);
+    }
+  }});
+  assert.equal(moveTarget.status,'attention');
+  assert.match(moveTarget.errors[0].reason,/批准 BUILD/);
+  assert.equal(c.posts.length,0);
+  write(c.j.registryFile,registry);
+  const unrelated=await c.dispatch({now:c.now+61000,afterStage:stage=>{
+    if(stage==='build-dispatch-prepared'){
+      const other={...registry.bindings[0],id:'other',project:'other',jobs:{check:'other/CHECK'}};
+      delete other.review; delete other.build;
+      registry.bindings.push(other);
+      write(c.j.registryFile,registry);
+    }
+  }});
+  assert.equal(unrelated.sent.length,1,JSON.stringify(unrelated));
+  assert.equal(c.posts.length,1);
 });

@@ -97,7 +97,8 @@ node "$WL_QUALITY_CLI" "$@"
       } finally { archiveArtifacts artifacts: 'wl-ops-public/*.json,wl-ops-public/*.html,wl-ops-public/*.css,wl-ops-public/projects/*.json', allowEmptyArchive: true }
     }
   }
-  if (fileExists('wl-ops-public/summary.json')) {
+  // Inventory and its timer are observational by default. Legacy dispatch is per run, explicitly opted in.
+  if (params.PERMIT_CHECK_DISPATCH == true && fileExists('wl-ops-public/summary.json')) {
     def summary = readJSON(file: 'wl-ops-public/summary.json', returnPojo: true)
     if (!summary.globalGaps) wlOpsContinue(cfg, summary)
   }
@@ -210,7 +211,7 @@ def call(Map cfg, def bootstrap) {
           def options = [disableConcurrentBuilds()]
           if (cfg.role == 'node') {
             def enabled = params.ENABLE_MONITOR == true
-            options.add(parameters([booleanParam(name: 'TEST_NOTIFICATION', defaultValue: false, description: '仅测试流水线机器人签名推送'), booleanParam(name: 'ENABLE_MONITOR', defaultValue: enabled, description: '启用每5分钟发现项目、检查接入缺项并提醒；不代替业务九维检查'), booleanParam(name: 'RETRY_NOTIFICATION', defaultValue: false, description: '核对群记录后补发本轮缺项通知，可能重复；仅本次'), booleanParam(name: 'RETRY_UNCONFIRMED_CHECK', defaultValue: false, description: '核对队列和运行记录后重试未确认CHECK，可能重复；仅本次')]))
+            options.add(parameters([booleanParam(name: 'TEST_NOTIFICATION', defaultValue: false, description: '仅测试流水线机器人签名推送'), booleanParam(name: 'ENABLE_MONITOR', defaultValue: enabled, description: '定时发现项目、检查接入缺项并提醒'), booleanParam(name: 'RETRY_NOTIFICATION', defaultValue: false, description: '核对群记录后补发本轮缺项通知，可能重复；仅本次'), booleanParam(name: 'PERMIT_CHECK_DISPATCH', defaultValue: false, description: '仅在明确批准批量启动时使用。默认仅盘点，业务试点仍人工启动CHECK'), booleanParam(name: 'RETRY_UNCONFIRMED_CHECK', defaultValue: false, description: '已批准批量启动并核对队列后，可重试未确认CHECK，仅本次')]))
             options.add(pipelineTriggers(enabled ? [cron('H/5 * * * *')] : []))
           }
           if (cfg.role == 'fleet') options.add(parameters([

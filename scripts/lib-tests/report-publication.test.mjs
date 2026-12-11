@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, realpathSync, readFileSync, writeFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { archiveQualityReport, verifyPublishedQualityReport } from "../../lib/report-publication.js";
+import { archiveQualityReport, verifyPublishedQualityReport, assertReportEvidenceSize } from "../../lib/report-publication.js";
 
 function fixture(t, stage = "local-hook") {
   const root = mkdtempSync(path.join(realpathSync(tmpdir()), "wl-report-publication-"));
@@ -47,4 +47,46 @@ for (const mode of ["login", "json", "403", "old-report"]) test(`发布校验拒
   const f = fixture(t), p = f.run();
   await assert.rejects(() => verifyPublishedQualityReport({ manifestFile: p.manifestFile, expectedOrigin: "https://jenkins.example.invalid", fetchImpl: async () =>
     new Response(mode === "login" ? "<html>Sign in</html>" : mode === "old-report" ? "<html>Old report</html>" : "{}", { status: mode === "403" ? 403 : 200, headers: { "Content-Type": mode === "json" ? "application/json" : "text/html" } }) }), /尚不可访问|不一致/);
+});
+
+test('在线概览小于 256 KiB，完整证据大于旧页面限额仍原样保留并核验', async t=>{
+  const f=fixture(t,'ci'),finding=f.input.summary.findings[0];
+  f.input.summary.findings=Array.from({length:8002},(_,i)=>({...finding,fingerprint:i.toString(16).padStart(64,'0'),suggestion:'保留原始检查依据与建议'.repeat(155)}));
+  const a=archiveQualityReport({input:f.input,outDir:f.root,publicationOverview:true,jenkinsBuildUrl:'https://jenkins.example.invalid/job/CHECK/4/'});
+  const html=readFileSync(a.entryFile),summaryFile=path.join(a.archiveDir,'quality-summary.json'),full=readFileSync(summaryFile);
+  assert(html.length<256*1024&&full.length>32*1024*1024);
+  assert.match(html.toString(),/href="quality-summary\.json"/);
+  assert.deepEqual(JSON.parse(full),f.input.summary);
+  let hits=[];const fetchImpl=async(url,opts)=>{
+    hits.push(url);assert.equal(opts.redirect,'error');
+    if(url===a.reportUrl)return new Response(html,{headers:{'content-type':'text/html'}});
+    if(url.endsWith('/report.css'))return new Response(readFileSync(path.join(a.archiveDir,'report.css')),{headers:{'content-type':'text/css'}});
+    assert.equal(url,a.evidenceUrl);return new Response(full,{headers:{'content-type':'application/octet-stream'}});
+  };
+  const params={manifestFile:a.manifestFile,expectedOrigin:'https://jenkins.example.invalid',expectedPublication:a,fetchImpl};
+  const verified=await verifyPublishedQualityReport(params);
+  assert.equal(verified.evidence?.bytes,full.length);assert.equal(verified.evidence.sha256,a.summarySha256);
+  const cssUrl=new URL('report.css',a.reportUrl).href;
+  assert.equal(verified.stylesheet.url,cssUrl);assert.equal(verified.stylesheet.sha256,a.styleSha256);
+  assert.deepEqual(hits,[a.reportUrl,cssUrl,a.evidenceUrl]);hits=[];
+  await verifyPublishedQualityReport({...params,verifiedEvidenceReceipt:verified});
+  assert.deepEqual(hits,[a.reportUrl,cssUrl]);
+  await assert.rejects(verifyPublishedQualityReport({...params,verifiedEvidenceReceipt:{...verified,buildUrl:'https://jenkins.example.invalid/job/CHECK/3/'}}),/发布验收没有核对/);
+});
+
+test('完整证据缺失、登录页或内容不符时，不能签收在线发布',async t=>{
+  const f=fixture(t,'ci');
+  const a=archiveQualityReport({input:f.input,outDir:f.root,publicationOverview:true,jenkinsBuildUrl:'https://jenkins.example.invalid/job/CHECK/4/'});
+  for(const response of [new Response(null,{status:404}),new Response('<html>Login</html>',{headers:{'content-type':'text/html'}}),new Response('{}',{headers:{'content-type':'application/json'}})]){
+    await assert.rejects(verifyPublishedQualityReport({manifestFile:a.manifestFile,expectedOrigin:'https://jenkins.example.invalid',fetchImpl:async url=>url===a.reportUrl?new Response(readFileSync(a.entryFile),{headers:{'content-type':'text/html'}}):url.endsWith('/report.css')?new Response(readFileSync(path.join(a.archiveDir,'report.css')),{headers:{'content-type':'text/css'}}):response}),/完整证据/);
+  }
+});
+
+test('报告样式缺失或摘要错误时提示样式，超限错误包含字节数和读取上限',async t=>{
+  const f=fixture(t,'ci');
+  const a=archiveQualityReport({input:f.input,outDir:f.root,publicationOverview:true,jenkinsBuildUrl:'https://jenkins.example.invalid/job/CHECK/4/'});
+  for(const response of [new Response(null,{status:404}),new Response('wrong',{headers:{'content-type':'text/css'}})]){
+    await assert.rejects(verifyPublishedQualityReport({manifestFile:a.manifestFile,expectedOrigin:'https://jenkins.example.invalid',fetchImpl:async url=>url===a.reportUrl?new Response(readFileSync(a.entryFile),{headers:{'content-type':'text/html'}}):response}),/报告样式 report.css/);
+  }
+  assert.throws(()=>assertReportEvidenceSize(1001,1000),/1001 字节.*1000 字节/);
 });

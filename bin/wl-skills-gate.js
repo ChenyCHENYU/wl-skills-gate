@@ -84,7 +84,7 @@ try {
       const { readFileSync } = await import("node:fs");
       if (!!o["--registry"] !== !!o["--config-dir"] || (o["--input"] && o["--registry"])) throw Error("可信流水线展示需要--registry与--config-dir成对提供，并读取本轮--summary");
       const input = o["--registry"] ? (await import('../lib/jenkins-report-presentation.js')).jenkinsReportInput({summaryFile:o["--summary"],reviewIndexFile:o["--review-index"],registryFile:o["--registry"],configDir:o["--config-dir"]}) : o["--input"] ? JSON.parse(readFileSync(o["--input"], "utf8")) : r.publicationInput({ summaryFile: o["--summary"], reviewIndexFile: o["--review-index"] });
-      result = r.archiveQualityReport({ input, outDir: path.resolve(o["--out-dir"]), jenkinsBuildUrl: o["--jenkins-build-url"] || process.env.BUILD_URL });
+      result = r.archiveQualityReport({ input, outDir: path.resolve(o["--out-dir"]), jenkinsBuildUrl: o["--jenkins-build-url"] || process.env.BUILD_URL, publicationOverview: !!o["--registry"] });
     } else if (action === "verify") {
       if (!o["--manifest"] || !(o["--jenkins-origin"] || process.env.JENKINS_URL)) throw new Error("验收需要--manifest和批准的Jenkins入口");
       const userEnv = o["--user-env"] || "WL_JENKINS_REPORT_USER", tokenEnv = o["--token-env"] || "WL_JENKINS_REPORT_TOKEN";
